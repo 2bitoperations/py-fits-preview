@@ -8,6 +8,7 @@ import argparse
 import json
 import re
 import shutil
+import tempfile
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -16,6 +17,7 @@ import numpy as np
 
 import compute_backend
 import ipc
+from version import __version__
 from astropy.io import fits
 from astropy.visualization import ZScaleInterval
 from PySide6.QtWidgets import (
@@ -26,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import (
     QImage, QPixmap, QFileOpenEvent, QKeySequence, QShortcut,
-    QPainter, QColor, QPen, QBrush, QPalette,
+    QPainter, QColor, QPen, QBrush, QPalette, QIcon,
 )
 from PySide6.QtCore import Qt, QEvent, QTimer, Signal, QPropertyAnimation, QRectF, Property
 
@@ -2211,6 +2213,26 @@ class MainWindow(QMainWindow):
 # Application
 # ---------------------------------------------------------------------------
 
+def _find_app_icon() -> QIcon | None:
+    """Locate a bundled or generated app icon without failing if missing."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass))
+    candidates.append(Path(sys.executable).resolve().parent)
+    candidates.append(Path(__file__).resolve().parent / "build" / "icons")
+
+    names = ("icon.ico", "icon.png") if sys.platform == "win32" else ("icon.png", "icon.ico")
+    for base in candidates:
+        for name in names:
+            path = base / name
+            if path.is_file():
+                icon = QIcon(str(path))
+                if not icon.isNull():
+                    return icon
+    return None
+
+
 class FitsApp(QApplication):
     # Emitted from the IPC accept-loop thread; queued connection (Qt's
     # default for cross-thread signals) delivers it safely on the GUI thread.
@@ -2218,6 +2240,15 @@ class FitsApp(QApplication):
 
     def __init__(self, argv):
         super().__init__(argv)
+        self.setApplicationName("FITS Preview")
+        self.setApplicationVersion(__version__)
+        self.setOrganizationName("2bitoperations")
+        try:
+            icon = _find_app_icon()
+            if icon is not None:
+                self.setWindowIcon(icon)
+        except Exception:
+            pass
         if sys.platform != "darwin":
             _apply_dark_theme(self)
         self._pending_file: str | None = None
@@ -2357,8 +2388,11 @@ def run_headless(fits_path: str, out_path: str, stretch_type: str):
 def main():
     _install_stderr_excepthook()
     
+    default_log_path = str(Path(tempfile.gettempdir()) / "py-fits-preview.log")
+
     parser = argparse.ArgumentParser(description="FITS Image Preview and Stretch Tool")
     parser.add_argument("file", nargs="?", help="Path to the FITS file to load")
+    parser.add_argument("--version", action="version", version=f"py-fits-preview {__version__}")
     parser.add_argument("--headless", action="store_true", help="Run without UI, saving the result to disk")
     parser.add_argument("--out", type=str, help="Output path for the stretched image (required if --headless)")
     parser.add_argument("--stretch", choices=["mtf", "auto", "zscale", "asinh"], default="mtf", 
@@ -2366,7 +2400,7 @@ def main():
     parser.add_argument("--ahead", type=int, help="Number of images to preload ahead of the current view")
     parser.add_argument("--behind", type=int, help="Number of images to keep preloaded behind the current view")
     parser.add_argument("--cache", type=int, help="Maximum number of fully stretched images to keep in RAM")
-    parser.add_argument("--log", action="store_true", help="Log debug output to /tmp/py-fits-preview.log")
+    parser.add_argument("--log", action="store_true", help=f"Log debug output to {default_log_path}")
     parser.add_argument("--debug", action="store_true", help="Enable verbose debug logging to console")
     args = parser.parse_args()
     
@@ -2382,7 +2416,7 @@ def main():
     )
     
     if args.log:
-        file_handler = logging.FileHandler("/tmp/py-fits-preview.log")
+        file_handler = logging.FileHandler(default_log_path)
         file_handler.setFormatter(logging.Formatter("%(asctime)s.%(msecs)03d %(levelname)-5s %(message)s", datefmt="%H:%M:%S"))
         logging.getLogger().addHandler(file_handler)
     

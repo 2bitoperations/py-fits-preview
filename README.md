@@ -63,7 +63,11 @@ Run `./install_mac.sh`. This generates an AppleScript Application Wrapper inside
 Run `./install_linux.sh`. This generates a `py-fits-preview.desktop` shortcut inside `~/.local/share/applications` and updates your XDG mime database so your file manager natively knows to route FITS documents to the pipeline.
 
 **Windows 11**:
-Double click `install_windows.bat`. This automatically updates your User Registry (`HKCU\Software\Classes`) to map `.fits` files to execute `uv run` within the repository directory.
+You can install FITS Preview in two ways (both register `.fit`/`.fits`/`.fts` file associations, add a Start Menu shortcut, install required runtime dependencies, and support clean uninstall via **Add/Remove Programs**):
+- **Graphical installer (recommended):** Download `py-fits-preview-<version>-windows-x64-install.exe` from GitHub Releases and double-click it.
+- **PowerShell / Portable zip:** Download and extract `py-fits-preview-<version>-windows-x64.zip`, then double-click `install.cmd` (or run `powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1`).
+- **Microsoft Store / MSIX:** GitHub Releases also publish an unsigned `py-fits-preview-<version>-windows-x64.msix` package for Store submission / sideloading.
+- **From a source checkout (dev):** Run `powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build_windows.ps1` followed by `packaging\windows\install.cmd` (or use `install_windows.bat` to register the live `uv run` checkout).
 
 ## License
 

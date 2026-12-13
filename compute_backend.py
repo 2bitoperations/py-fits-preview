@@ -1,8 +1,43 @@
-import threading
-import numpy as np
 import logging
+import os
+from pathlib import Path
+import sys
+import threading
+
+import numpy as np
+
+
+def _configure_numba_cache() -> Path | None:
+    """Point NUMBA_CACHE_DIR at a user-writable cache directory before importing numba."""
+    existing = os.environ.get("NUMBA_CACHE_DIR", "").strip()
+    if existing:
+        return Path(existing)
+
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        cache_dir = base / "py-fits-preview" / "numba_cache"
+    elif sys.platform == "darwin":
+        cache_dir = Path.home() / "Library" / "Caches" / "py-fits-preview" / "numba_cache"
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        base = Path(xdg) if xdg else Path.home() / ".cache"
+        cache_dir = base / "py-fits-preview" / "numba_cache"
+
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["NUMBA_CACHE_DIR"] = str(cache_dir)
+        return cache_dir
+    except OSError:
+        return None
+
+
+_configure_numba_cache()
 
 _log = logging.getLogger(__name__)
+
+# In frozen PyInstaller builds, source modules live inside PYZ without a filesystem
+# locator, so numba's cache=True raises RuntimeError at import time.
+_CACHE_JIT = not getattr(sys, "frozen", False)
 
 # Try importing backends
 try:
@@ -20,7 +55,7 @@ _numba_lock = threading.Lock()
 if HAS_NUMBA:
     _log.info("Using Numba backend for MTF stretch.")
     
-    @nb.njit(parallel=True, fastmath=True, cache=True)
+    @nb.njit(parallel=True, fastmath=True, cache=_CACHE_JIT)
     def _apply_mtf_color_numba(u16: np.ndarray, black: np.ndarray, span: np.ndarray, M_luma: float) -> np.ndarray:
         """
         Numba-accelerated color MTF stretch.
@@ -75,7 +110,7 @@ if HAS_NUMBA:
                 
         return out
 
-    @nb.njit(fastmath=True, cache=True)
+    @nb.njit(fastmath=True, cache=_CACHE_JIT)
     def estimate_fwhm(crop: np.ndarray, centroids: np.ndarray) -> float:
         """
         Numba-accelerated geometric FWHM estimation.

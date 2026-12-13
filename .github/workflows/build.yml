@@ -1,0 +1,263 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.calc.outputs.version }}
+      tag: ${{ steps.calc.outputs.tag }}
+      should_bump: ${{ steps.calc.outputs.should_bump }}
+      should_release: ${{ steps.calc.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute build version
+        id: calc
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_version=$(python3 -c '
+          import re, pathlib
+          text = pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          m = re.search(r"^version\s*=\s*\"([^\"]+)\"", text, re.M)
+          assert m, "version not found in pyproject.toml"
+          print(m.group(1))
+          ')
+
+          IFS='.' read -r major minor patch <<< "$base_version"
+          should_bump="false"
+          should_release="false"
+          version="$base_version"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag_ver="${GITHUB_REF_NAME#v}"
+            if [[ ! "$tag_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Tag version must match X.Y.Z, got: $tag_ver" >&2
+              exit 1
+            fi
+            version="$tag_ver"
+            should_release="true"
+          elif [[ "${GITHUB_EVENT_NAME}" != "pull_request" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            git fetch --tags --force
+            max_tag_patch=$(git tag -l "v${major}.${minor}.*" | sed -E "s/^v${major}\.${minor}\.([0-9]+)$/\1/;t;d" | sort -n | tail -n 1 || true)
+            if [[ -z "$max_tag_patch" ]]; then
+              # First release for this MAJOR.MINOR (or manual MAJOR.MINOR bump): release base_version as-is
+              version="$base_version"
+              should_bump="false"
+            else
+              next_patch=$(( (patch > max_tag_patch ? patch : max_tag_patch) + 1 ))
+              version="${major}.${minor}.${next_patch}"
+              should_bump="true"
+            fi
+            should_release="true"
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "should_bump=${should_bump}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${should_release}" >> "$GITHUB_OUTPUT"
+          echo "Computed version=${version}, tag=v${version}, should_bump=${should_bump}, should_release=${should_release}"
+
+  test:
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Qt runtime dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libegl1 libxkbcommon0 libdbus-1-3
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Apply release version bump
+        if: needs.version.outputs.should_bump == 'true'
+        run: uv run --no-project python packaging/bump_version.py --version "${{ needs.version.outputs.version }}" --lock
+
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+
+      - name: Run pytest
+        run: uv run pytest -q
+
+  build-windows:
+    needs: [version, test]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Apply release version bump
+        if: needs.version.outputs.should_bump == 'true'
+        run: uv run --no-project python packaging/bump_version.py --version "${{ needs.version.outputs.version }}" --lock
+
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+
+      - name: Build Windows packages (zip, install.exe, msix)
+        shell: pwsh
+        run: |
+          ./packaging/build_windows.ps1 -Version "${{ needs.version.outputs.version }}" -CI
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/py-fits-preview-*-windows-x64.zip
+            dist/py-fits-preview-*-windows-x64-install.exe
+            dist/py-fits-preview-*-windows-x64.msix
+          if-no-files-found: error
+
+  build-macos:
+    needs: [version, test]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Apply release version bump
+        if: needs.version.outputs.should_bump == 'true'
+        run: uv run --no-project python packaging/bump_version.py --version "${{ needs.version.outputs.version }}" --lock
+
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+
+      - name: Build macOS app bundle
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          uv run python packaging/make_icons.py --out build/icons
+          uv run pyinstaller fits-preview.spec --noconfirm --clean
+          "dist/FITS Preview.app/Contents/MacOS/fits-preview" --version
+          ditto -c -k --keepParent "dist/FITS Preview.app" "dist/py-fits-preview-${BUILD_VERSION}-macos-arm64.zip"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/py-fits-preview-*-macos-arm64.zip
+          if-no-files-found: error
+
+  build-linux:
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Qt runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libegl1 libxkbcommon0 libdbus-1-3
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Apply release version bump
+        if: needs.version.outputs.should_bump == 'true'
+        run: uv run --no-project python packaging/bump_version.py --version "${{ needs.version.outputs.version }}" --lock
+
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+
+      - name: Build Linux bundle
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          uv run python packaging/make_icons.py --out build/icons
+          uv run pyinstaller fits-preview.spec --noconfirm --clean
+          QT_QPA_PLATFORM=offscreen dist/fits-preview/fits-preview --version
+          tar -C dist -czf "dist/py-fits-preview-${BUILD_VERSION}-linux-x64.tar.gz" fits-preview
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist/py-fits-preview-*-linux-x64.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [version, build-windows, build-macos, build-linux]
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Commit and push version bump
+        if: needs.version.outputs.should_bump == 'true'
+        env:
+          NEXT_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          uv run --no-project python packaging/bump_version.py --version "$NEXT_VERSION" --lock
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pyproject.toml uv.lock version.py
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): bump version to v${NEXT_VERSION} [skip ci]"
+            git push origin HEAD:main
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TARGET_SHA=$(git rev-parse HEAD)
+          gh release create "$TAG" release-assets/* \
+            --target "$TARGET_SHA" \
+            --title "$TAG" \
+            --generate-notes
